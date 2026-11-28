@@ -210,7 +210,7 @@ def test_missing_status(client):
         client.get_status()
 
 
-@pytest.mark.parametrize("status_id", [None, -1, 99])
+@pytest.mark.parametrize("status_id", [None, -1, 99, True, 1.0, "1"])
 def test_invalid_status_id(client, status_id):
     client.session.get.return_value = make_response({
         "status": {"id": status_id},
@@ -253,3 +253,18 @@ def test_close_session(client):
     client.close()
 
     client.session.close.assert_called_once()
+
+
+def test_retry_after_header(client):
+    response = make_response(status_code=429)
+    response.headers = {"Retry-After": "180"}
+    client.session.get.return_value = response
+    with pytest.raises(SvitlobotAPIError) as error:
+        client.get_status()
+    assert error.value.retry_after == 180
+
+
+def test_accepted_off_is_an_unconfirmed_result(live_client):
+    live_client.session.get.return_value = make_response(status_code=202)
+    with pytest.raises(SvitlobotAPIError, match="later processing"):
+        live_client.ping_off()

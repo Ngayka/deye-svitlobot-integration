@@ -1,14 +1,13 @@
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-
-load_dotenv(BASE_DIR / ".env")
-
 
 def get_required_env(name: str) -> str:
     value = os.getenv(name)
@@ -36,16 +35,16 @@ def get_bool_env(name: str, default: bool = False) -> bool:
 @dataclass(frozen=True)
 class Config:
     # Deye Cloud API
-    deye_base_url: str
-    deye_app_id: str
+    deye_base_url: str = field(repr=False)
+    deye_app_id: str = field(repr=False)
     deye_app_secret: str = field(repr=False)
     deye_email: str = field(repr=False)
     deye_password: str = field(repr=False)
-    deye_station_id: int
-    deye_inverter_sn: str
+    deye_station_id: int = field(repr=False)
+    deye_inverter_sn: str = field(repr=False)
 
     # Svitlobot API
-    svitlobot_base_url: str
+    svitlobot_base_url: str = field(repr=False)
     svitlobot_channel_key: str = field(repr=False)
 
     # Monitoring
@@ -70,8 +69,40 @@ class Config:
         )
 
         for name in positive_fields:
-            if getattr(self, name) <= 0:
-                raise ValueError(f"{name} must be positive")
+            value = getattr(self, name)
+            valid_type = type(value) is int or (
+                name == "grid_voltage_threshold" and type(value) is float
+            )
+            if not valid_type or value <= 0 or (
+                type(value) is float and not math.isfinite(value)
+            ):
+                raise ValueError(f"{name} must be a finite positive number")
+
+        for name in (
+            "deye_app_id", "deye_app_secret", "deye_email", "deye_password",
+            "deye_inverter_sn", "svitlobot_channel_key",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Required configuration: {name}")
+
+        for name in ("deye_base_url", "svitlobot_base_url"):
+            value = getattr(self, name)
+            try:
+                url = urlsplit(value)
+                valid = (
+                    url.scheme == "https" and url.hostname and url.username is None
+                    and url.port != 0
+                    and not any(c.isspace() or not c.isprintable() for c in value)
+                    and not any(c in value for c in ("\\", "?", "#"))
+                )
+            except (ValueError, TypeError, AttributeError):
+                valid = False
+            if not valid:
+                raise ValueError(f"Invalid HTTPS base URL: {name}")
+
+        if type(self.dry_run) is not bool:
+            raise ValueError("Invalid DRY_RUN")
 
         if self.ping_interval < 60:
             raise ValueError(
@@ -88,7 +119,16 @@ class Config:
             raise ValueError("Invalid LOG_LEVEL")
 
 
+def get_number_env(name: str, converter, default: str | None = None):
+    value = get_required_env(name) if default is None else os.getenv(name, default)
+    try:
+        return converter(value)
+    except ValueError:
+        raise ValueError(f"Invalid numeric value for {name}") from None
+
+
 def load_config() -> Config:
+    load_dotenv(BASE_DIR / ".env", interpolate=False)
     return Config(
         # Deye Cloud API
         deye_base_url=get_required_env(
@@ -98,9 +138,7 @@ def load_config() -> Config:
         deye_app_secret=get_required_env("DEYE_APP_SECRET"),
         deye_email=get_required_env("DEYE_EMAIL"),
         deye_password=get_required_env("DEYE_PASSWORD"),
-        deye_station_id=int(
-            get_required_env("DEYE_STATION_ID")
-        ),
+        deye_station_id=get_number_env("DEYE_STATION_ID", int),
         deye_inverter_sn=get_required_env(
             "DEYE_INVERTER_SN"
         ),
@@ -114,15 +152,11 @@ def load_config() -> Config:
         ),
 
         # Monitoring
-        poll_interval=int(os.getenv("POLL_INTERVAL", "60")),
-        ping_interval=int(os.getenv("PING_INTERVAL", "120")),
-        max_data_age=int(os.getenv("MAX_DATA_AGE", "300")),
-        grid_voltage_threshold=float(
-            os.getenv("GRID_VOLTAGE_THRESHOLD", "100")
-        ),
-        request_timeout=int(
-            os.getenv("REQUEST_TIMEOUT", "15")
-        ),
+        poll_interval=get_number_env("POLL_INTERVAL", int, "60"),
+        ping_interval=get_number_env("PING_INTERVAL", int, "120"),
+        max_data_age=get_number_env("MAX_DATA_AGE", int, "180"),
+        grid_voltage_threshold=get_number_env("GRID_VOLTAGE_THRESHOLD", float, "100"),
+        request_timeout=get_number_env("REQUEST_TIMEOUT", int, "15"),
 
         # Application
         dry_run=get_bool_env("DRY_RUN", default=True),

@@ -11,6 +11,10 @@ logger = logging.getLogger(__name__)
 class SvitlobotAPIError(Exception):
     """Svitlobot API error."""
 
+    def __init__(self, message: str, *, retry_after: int = 0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class SvitlobotClient:
 
@@ -52,9 +56,17 @@ class SvitlobotClient:
             ) from None
 
         if response.status_code == 429:
+            try:
+                retry_after = int(response.headers.get("Retry-After", "60"))
+            except (ValueError, TypeError):
+                retry_after = 60
             raise SvitlobotAPIError(
-                "Svitlobot API rate limit exceeded"
+                "Svitlobot API rate limit exceeded",
+                retry_after=max(60, min(retry_after, 86400)),
             )
+
+        if response.status_code == 202 and endpoint != "status":
+            raise SvitlobotAPIError("Svitlobot accepted signal for later processing")
 
         if response.status_code != 200:
             raise SvitlobotAPIError(
@@ -94,7 +106,8 @@ class SvitlobotClient:
                 "Channel status is missing"
             )
 
-        if status.get("id") not in (0, 1, 2, 3, 4):
+        status_id = status.get("id")
+        if type(status_id) is not int or status_id not in (0, 1, 2, 3, 4):
             raise SvitlobotAPIError(
                 "Unknown channel status"
             )

@@ -36,7 +36,12 @@ class GridMonitor:
         self._last_ping_at: float | None = None
 
         self._off_confirmations = 0
-        self._off_signal_sent = False
+        self._off_resolved = False
+        self._off_attempts = 0
+        self._next_status_at = 0.0
+        self._svitlobot_retry_at = 0.0
+        self._last_signal_at: float | None = None
+        self._last_voltages: tuple[float, float, float] | None = None
 
     def _get_voltages(
         self,
@@ -44,16 +49,23 @@ class GridMonitor:
     ) -> tuple[float, float, float]:
         """Extract grid voltage for all three phases."""
 
-        values = {
-            item["key"]: item["value"]
-            for item in data["dataList"]
-        }
+        phases = ("GridVoltageL1", "GridVoltageL2", "GridVoltageL3")
+        rows = data["dataList"]
+        if not isinstance(rows, list):
+            raise ValueError("Invalid telemetry list")
 
-        voltages = (
-            float(values["GridVoltageL1"]),
-            float(values["GridVoltageL2"]),
-            float(values["GridVoltageL3"]),
-        )
+        values = {}
+        for item in rows:
+            if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+                raise ValueError("Invalid telemetry item")
+            key = item["key"]
+            if key in phases:
+                value = item["value"]
+                if key in values or isinstance(value, bool):
+                    raise ValueError("Invalid grid voltage field")
+                values[key] = float(value)
+
+        voltages = tuple(values[key] for key in phases)
 
         if any(
             not math.isfinite(value) or value < 0
@@ -102,48 +114,64 @@ class GridMonitor:
         """Handle full or partial grid availability."""
 
         self._off_confirmations = 0
-        self._off_signal_sent = False
-
-        previous_state = self.state
-
+        self._off_resolved = False
+        self._off_attempts = 0
         self._set_state(state)
-
         now = time.monotonic()
-
-        restored = previous_state in (
-            GridState.GRID_OFF,
-            GridState.UNKNOWN,
-        )
-
-        ping_due = (
+        if (
+            self._signal_due(now)
+            and (
                 self._last_ping_at is None
-                or now - self._last_ping_at
-                >= self.config.ping_interval - 5
+                or now - self._last_ping_at >= self.config.ping_interval
+            )
+        ):
+            self._last_ping_at = self._last_signal_at = now
+            self.svitlobot_client.ping()
+
+    def _signal_due(self, now: float) -> bool:
+        return now >= self._svitlobot_retry_at and (
+            self._last_signal_at is None or now - self._last_signal_at >= 60
         )
 
-        if restored or ping_due:
-            self.svitlobot_client.ping()
-            self._last_ping_at = time.monotonic()
-
-    def _handle_grid_off(self, is_new_sample: bool) -> None:
+    def _handle_grid_off(self, is_new_sample: bool, collection_time: int) -> None:
         """Confirm outage using distinct telemetry samples."""
-
         if is_new_sample:
-            self._off_confirmations += 1
+            self._off_confirmations = min(2, self._off_confirmations + 1)
 
         if self._off_confirmations < 2:
-            logger.info(
-                "Possible outage: confirmation %s/2",
-                self._off_confirmations,
-            )
+            logger.info("Possible outage: confirmation %s/2", self._off_confirmations)
             return
 
         self._set_state(GridState.GRID_OFF)
+        now = time.monotonic()
+        if self._off_resolved or now < self._next_status_at or not self._signal_due(now):
+            return
 
-        if not self._off_signal_sent:
-            self.svitlobot_client.ping_off()
-            self._off_signal_sent = True
-            self._last_ping_at = None
+        self._next_status_at = now + self.config.ping_interval
+        if not self.config.dry_run:
+            status_id = self.svitlobot_client.get_status()["status"]["id"]
+            if status_id == 2:
+                self._off_resolved = True
+                logger.info("Svitlobot channel already reports GRID OFF")
+                return
+            if status_id != 1:
+                logger.warning("Svitlobot channel state is inconclusive")
+                return
+
+        if self._off_attempts >= 2:
+            self._off_resolved = True
+            logger.error("Svitlobot outage notification attempt limit reached")
+            return
+
+        if time.time() - collection_time > self.config.max_data_age:
+            self._handle_unknown()
+            logger.warning("Telemetry expired while checking channel status")
+            return
+
+        self._off_attempts += 1
+        self._last_signal_at = time.monotonic()
+        self.svitlobot_client.ping_off()
+        self._off_resolved = True
 
     def poll(self) -> None:
         """Execute one monitoring cycle."""
@@ -151,12 +179,19 @@ class GridMonitor:
         try:
             data = self.deye_client.get_latest_data()
 
-            collection_time = int(data["collectionTime"])
-            data_age = time.time() - collection_time
+            timestamp = data["collectionTime"]
+            if type(timestamp) is not int and not (
+                isinstance(timestamp, str) and timestamp.isascii() and timestamp.isdecimal()
+            ):
+                raise ValueError("Invalid collectionTime")
+            collection_time = int(timestamp)
+            if collection_time <= 0:
+                raise ValueError("Invalid collectionTime")
+            now = time.time()
+            data_age = now - collection_time
 
             if (
-                data_age > self.config.max_data_age
-                or data_age < -10
+                data_age > self.config.max_data_age or data_age < -10
             ):
                 logger.warning(
                     "Invalid telemetry age: %.0f sec",
@@ -174,14 +209,33 @@ class GridMonitor:
                 self._handle_unknown()
                 return
 
-            voltages = self._get_voltages(data)
-            detected_state = self._detect_state(voltages)
-
             is_new_sample = (
                 collection_time != self._last_collection_time
             )
 
-            self._last_collection_time = collection_time
+            if is_new_sample:
+                if (
+                    self._last_collection_time is not None
+                    and now - self._last_collection_time > self.config.max_data_age
+                ):
+                    self._off_confirmations = 0
+                self._last_collection_time = collection_time
+                self._last_voltages = None
+
+            try:
+                voltages = self._get_voltages(data)
+            except (KeyError, ValueError, TypeError, OverflowError):
+                self._last_voltages = None
+                raise
+
+            if not is_new_sample and voltages != self._last_voltages:
+                self._last_voltages = None
+                raise ValueError("Conflicting or invalid telemetry for collectionTime")
+            self._last_voltages = voltages
+            if not is_new_sample and self.state == GridState.UNKNOWN:
+                return
+
+            detected_state = self._detect_state(voltages)
 
             logger.info(
                 "L1=%.2f V | L2=%.2f V | L3=%.2f V | "
@@ -208,7 +262,7 @@ class GridMonitor:
 
         try:
             if detected_state == GridState.GRID_OFF:
-                self._handle_grid_off(is_new_sample)
+                self._handle_grid_off(is_new_sample, collection_time)
 
             else:
                 if detected_state == GridState.GRID_PARTIAL:
@@ -217,6 +271,8 @@ class GridMonitor:
                 self._handle_grid_on(detected_state)
 
         except SvitlobotAPIError as error:
+            if error.retry_after:
+                self._svitlobot_retry_at = time.monotonic() + error.retry_after
             logger.error("Svitlobot error: %s", error)
 
     def run(self) -> None:

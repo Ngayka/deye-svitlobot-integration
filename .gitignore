@@ -20,3 +20,7 @@ __pycache__/
 logs/
 *.log
 data/
+*.tmp
+*.swp
+*.bak
+*~

@@ -1,11 +1,19 @@
 import hashlib
-import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import requests
 
 from app.deye_client import DeyeClient, DeyeAPIError
+
+
+time = SimpleNamespace(time=lambda: 10_000, monotonic=lambda: 10_000)
+
+
+@pytest.fixture(autouse=True)
+def deye_clock(monkeypatch):
+    monkeypatch.setattr("app.deye_client.time", time)
 
 
 @pytest.fixture
@@ -296,4 +304,54 @@ def test_close_session(client):
     client.close()
 
     client.session.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [302, 307, 308])
+def test_redirect_is_rejected(client, status):
+    client.session.post.return_value = make_response({}, status)
+    with pytest.raises(DeyeAPIError):
+        client.authenticate()
+    kwargs = client.session.post.call_args.kwargs
+    assert kwargs["allow_redirects"] is False
+    assert kwargs["timeout"] == 15
+
+
+@pytest.mark.parametrize("devices", [[None], [{"deviceSn": "1234567890"}] * 2])
+def test_unexpected_device_rows(client, devices):
+    set_valid_token(client)
+    client.session.post.return_value = make_response({
+        "success": True, "deviceDataList": devices,
+    })
+    with pytest.raises(DeyeAPIError):
+        client.get_latest_data()
+
+
+def test_no_secrets_from_network_or_remote_api_error(client, config):
+    set_valid_token(client)
+    client.session.post.side_effect = [
+        requests.ConnectionError(config.deye_app_secret),
+        make_response({"success": False, "code": config.deye_app_secret}),
+    ]
+    for _ in range(2):
+        with pytest.raises(DeyeAPIError) as error:
+            client.get_latest_data()
+        assert config.deye_app_secret not in str(error.value)
+
+
+def test_retryable_http_errors_back_off(client, monkeypatch):
+    clock = Mock(return_value=10_000)
+    monkeypatch.setattr(time, "monotonic", clock)
+    set_valid_token(client)
+    client.session.post.side_effect = [
+        make_response({}, 429), make_response({}, 503), telemetry_response(),
+    ]
+    for delay in (60, 120):
+        with pytest.raises(DeyeAPIError):
+            client.get_latest_data()
+        clock.return_value += delay - 1
+        with pytest.raises(DeyeAPIError, match="deferred"):
+            client.get_latest_data()
+        clock.return_value += 1
+    assert client.get_latest_data()["deviceSn"] == "1234567890"
+    assert client.session.post.call_count == 3
 

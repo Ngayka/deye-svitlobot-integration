@@ -18,6 +18,9 @@ class DeyeClient:
 
         self._access_token: str | None = None
         self._token_expires_at: float = 0
+        self._token_refresh_margin = 300
+        self._retry_at = 0.0
+        self._backoff = 0
 
     def authenticate(self) -> None:
         """Authenticate and obtain an access token."""
@@ -42,14 +45,20 @@ class DeyeClient:
 
         token = data.get("accessToken")
 
-        if not token:
+        if not isinstance(token, str) or not token or not token.isascii() or any(
+            not char.isprintable() or char.isspace() for char in token
+        ):
             raise DeyeAPIError(
                 "Access token is missing in API response"
             )
 
         try:
-            expires_in = int(data["expiresIn"])
-        except (KeyError, ValueError, TypeError):
+            lifetime = data["expiresIn"]
+            if type(lifetime) not in (int, str):
+                raise ValueError
+            expires_in = int(lifetime)
+            expires_at = time.monotonic() + expires_in
+        except (KeyError, ValueError, TypeError, OverflowError):
             raise DeyeAPIError(
                 "Invalid token expiration value"
             ) from None
@@ -58,16 +67,15 @@ class DeyeClient:
             raise DeyeAPIError("Token lifetime must be positive")
 
         self._access_token = token
-        self._token_expires_at = (
-            time.monotonic() + expires_in
-        )
+        self._token_expires_at = expires_at
+        self._token_refresh_margin = min(300, expires_in / 10)
 
     def _ensure_token(self) -> None:
         """Authenticate if token is missing or expiring."""
 
         if (
             not self._access_token
-            or time.monotonic() >= self._token_expires_at - 300
+            or time.monotonic() >= self._token_expires_at - self._token_refresh_margin
         ):
             self.authenticate()
 
@@ -79,6 +87,9 @@ class DeyeClient:
         authenticated: bool = False,
     ) -> dict:
         """Execute a POST request to Deye Cloud."""
+
+        if time.monotonic() < self._retry_at:
+            raise DeyeAPIError("Deye Cloud request deferred after HTTP error")
 
         attempts = 2 if authenticated else 1
 
@@ -100,6 +111,7 @@ class DeyeClient:
                     params=params,
                     headers=headers,
                     timeout=self.config.request_timeout,
+                    allow_redirects=False,
                 )
 
             except requests.RequestException:
@@ -110,12 +122,15 @@ class DeyeClient:
             if (
                 response.status_code == 401
                 and authenticated
-                and attempt == 0
             ):
                 self._access_token = None
-                continue
+                if attempt == 0:
+                    continue
 
-            if not response.ok:
+            if not 200 <= response.status_code < 300:
+                if response.status_code == 429 or 500 <= response.status_code < 600:
+                    self._backoff = min(300, 2 * self._backoff or 60)
+                    self._retry_at = time.monotonic() + self._backoff
                 raise DeyeAPIError(
                     f"Deye HTTP error: {response.status_code}"
                 )
@@ -134,9 +149,10 @@ class DeyeClient:
 
             if data.get("success") is not True:
                 raise DeyeAPIError(
-                    f"Deye API error: code={data.get('code')}"
+                    "Deye API reported failure"
                 )
 
+            self._backoff = 0
             return data
 
         raise DeyeAPIError("Deye authentication failed")
@@ -159,15 +175,20 @@ class DeyeClient:
 
         devices = data.get("deviceDataList", [])
 
-        if not isinstance(devices, list):
+        if not isinstance(devices, list) or any(
+            not isinstance(device, dict) for device in devices
+        ):
             raise DeyeAPIError("Invalid device list")
 
-        for device in devices:
-            if device.get("deviceSn") == self.config.deye_inverter_sn:
-                return device
+        matching = [
+            device for device in devices
+            if device.get("deviceSn") == self.config.deye_inverter_sn
+        ]
+        if len(matching) == 1:
+            return matching[0]
 
         raise DeyeAPIError(
-            "Requested inverter not found in API response"
+            "Expected exactly one matching inverter in API response"
         )
 
     def close(self) -> None:
