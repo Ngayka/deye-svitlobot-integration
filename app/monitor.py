@@ -155,7 +155,11 @@ class GridMonitor:
                 logger.info("Svitlobot channel already reports GRID OFF")
                 return
             if status_id != 1:
-                logger.warning("Svitlobot channel state is inconclusive")
+                logger.warning(
+                    "Svitlobot channel state is inconclusive | status_id=%s",
+                    status_id,
+                )
+
                 return
 
         if self._off_attempts >= 2:

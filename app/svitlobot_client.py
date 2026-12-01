@@ -111,7 +111,10 @@ class SvitlobotClient:
             raise SvitlobotAPIError(
                 "Unknown channel status"
             )
-
+        logger.info(
+            "Svitlobot channel status received | id=%s",
+            status_id,
+        )
         return data
 
     def ping(self) -> bool:
